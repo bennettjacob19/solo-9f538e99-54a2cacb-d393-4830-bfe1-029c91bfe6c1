@@ -22,15 +22,25 @@
     <label>单次请求超时（秒）
       <input type="number" name="timeout_s" min="0.1" step="0.1" value="3" required>
     </label>
-    <label>旧分片模拟
+    <label>旧分片整批模拟（合并后的一次请求）
       <select name="old_mode">
         <option value="fast">正常回包</option>
-        <option value="slow">慢回包</option>
-        <option value="fail">失败 (503)</option>
+        <option value="slow">整批慢回包</option>
+        <option value="fail">整批失败 (503)</option>
       </select>
     </label>
-    <label>旧分片慢回包（毫秒）
+    <label>旧分片整批慢回包（毫秒）
       <input type="number" name="old_slow_ms" min="0" step="100" value="0">
+    </label>
+    <label>批内迁移目标模拟（单独作用于批次内该项）
+      <select name="batch_migrated_mode">
+        <option value="fast">与整批一致 / 正常</option>
+        <option value="slow">单独调慢批内迁移目标</option>
+        <option value="fail">单独让批内迁移目标失败</option>
+      </select>
+    </label>
+    <label>批内迁移目标慢回包（毫秒）
+      <input type="number" name="batch_migrated_slow_ms" min="0" step="100" value="0">
     </label>
     <label>新分片模拟
       <select name="new_mode">
@@ -47,7 +57,7 @@
       <button type="button" id="next-round">发起下一轮</button>
     </div>
   </form>
-  <p class="hint">每轮固定目标保留 1 个名额，其余由新旧分片共享；失败与超时同样占额。旧分片在接管轮次或最后一轮之后不再抓迁移目标。</p>
+  <p class="hint">旧分片本轮要抓固定+迁移两个目标时，两次抓取已合并为 <code>/old/batch</code> 一次 HTTP 请求，占用固定目标的保留名额（实发只计 1 次）；省出的共享名额给新分片抓迁移目标。上限为 1 时只有该保留批次、新分片不发。批内两份样本各自判定，一份失败/无效不影响另一份入账；每目标每轮只收首份有效样本。接管后迟到的旧批次仍可给固定目标入账，其中迁移目标旧样本丢弃。上一轮在途时仍可开下一轮。</p>
 </section>
 
 <section id="summary" class="summary"></section>
@@ -59,13 +69,13 @@
       <tr>
         <th>轮次</th>
         <th>上限 / 实发</th>
-        <th>旧/新实发</th>
-        <th>固定目标样本来源</th>
-        <th>迁移目标样本来源</th>
+        <th>旧/新实发（批次计 1）</th>
+        <th>固定目标 · 入账时刻</th>
+        <th>迁移目标 · 入账时刻</th>
         <th>缺样</th>
         <th>用时</th>
         <th>接管</th>
-        <th>在途</th>
+        <th>在途请求</th>
       </tr>
     </thead>
     <tbody></tbody>
@@ -73,7 +83,9 @@
 </section>
 
 <section class="details">
-  <h2>各轮请求明细</h2>
+  <h2>各轮实发 HTTP 请求（每轮实发次数 / 批次内逐项判定）</h2>
+  <div id="dispatches"></div>
+  <h2>各目标样本判定明细（含入账耗时）</h2>
   <div id="attempts"></div>
   <h2>接管事件</h2>
   <ul id="takeovers"></ul>

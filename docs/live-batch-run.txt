@@ -1,0 +1,80 @@
+
+INFO 场景 D：上限=1 边界（保留批次只对应固定名额，无新请求）
+  第1轮 上限1 实发1 (旧1/新0, 批次1, 空额0) 用时4.4ms 接管=False 在途=0
+    请求#1 old /old/batch targets=[fixed,migrated] -> ok HTTP 200 4.4ms :: fixed=admitted#1 +4.4ms | migrated=admitted#1 +4.4ms
+    目标 fixed: sample=old#1 missing=False admitted=1 failed=0 dropped=0
+    目标 migrated: sample=old#1 missing=False admitted=1 failed=0 dropped=0
+  提示: 旧分片按配置最多在第 5 轮发请求；固定目标只挂在旧分片上，自第 6 轮起会缺样。旧分片要真正停止，需先处置固定目标。
+  提示: 上限为 1：只有固定目标的 1 个保留名额，旧分片把固定与迁移两次抓取合并进同一个批次 HTTP 请求（实发仍计 1 次）；共享名额为 0，新分片不发请求，保留名额仍只对应固定目标。
+  提示: 尚未接管：迁移目标仍由旧批次入账，新分片还没有首份有效样本。
+  [PASS] cap=1 实发=1 -- got 1
+  [PASS] cap=1 旧1/新0 -- {'new': 0, 'old': 1}
+  [PASS] cap=1 唯一请求是合并批次且含两目标
+  [PASS] cap=1 固定入账 old# -- old#1
+  [PASS] cap=1 迁移随批次入账 old# -- old#1
+  [PASS] cap=1 未接管
+  [PASS] 样例端 old/batch 仅 +1 次命中 -- 0 -> 1
+  [PASS] 样例端 new/metrics 0 次命中
+
+INFO 场景 A：上限=2，旧两抓合并为一批，共享名额给新分片
+  第1轮 上限2 实发2 (旧1/新1, 批次1, 空额0) 用时156.7ms 接管=True 在途=0
+    请求#2 old /old/batch targets=[fixed,migrated] -> ok HTTP 200 156.7ms :: fixed=admitted#2 +156.7ms | migrated=dropped#2
+    请求#3 new /new/metrics targets=[migrated] -> ok HTTP 200 4.5ms :: migrated=admitted#1 +4.5ms
+    目标 fixed: sample=old#2 missing=False admitted=1 failed=0 dropped=0
+    目标 migrated: sample=new#1 missing=False admitted=1 failed=0 dropped=1
+  接管事件: 第1轮 new#1
+  提示: 旧分片按配置最多在第 5 轮发请求；固定目标只挂在旧分片上，自第 6 轮起会缺样。旧分片要真正停止，需先处置固定目标。
+  提示: 上限 2：固定保留 1 个名额由旧分片批次请求占用（接管前批次内同时携带固定与迁移两份样本，只算 1 次实发）；省出的 1 个共享名额给新分片抓迁移目标，每轮每分片每目标最多 1 次，多出的名额空着。
+  提示: 接管后收到并丢弃了 1 份旧批次中的迁移目标迟到样本（均未入账）；同一批的固定目标样本仍可正常入账。
+  [PASS] cap=2 每轮实发=2 -- 2
+  [PASS] cap=2 旧批次1 + 新1 -- {'new': 1, 'old': 1}
+  [PASS] 旧请求是 /old/batch 且携带 fixed+migrated
+  [PASS] 新请求是 /new/metrics 抓 migrated
+  [PASS] 固定由批次入账 old# -- old#2
+  [PASS] 迁移由新分片入账 new# 并接管 -- new#1 takeover=1
+  [PASS] 批次内迁移旧样本接管后丢弃
+  [PASS] 服务端证明：old/batch +1
+  [PASS] 服务端证明：old/metrics +0（不再发两次）
+  [PASS] 服务端证明：new/metrics +1
+
+INFO 场景 B：批内迁移目标单独失败，固定目标另一份仍入账
+  第1轮 上限2 实发2 (旧1/新1, 批次1, 空额0) 用时5.2ms 接管=True 在途=0
+    请求#4 old /old/batch targets=[fixed,migrated] -> ok HTTP 200 5.1ms :: fixed=admitted#3 +5.2ms | migrated=failed
+    请求#5 new /new/metrics targets=[migrated] -> ok HTTP 200 4.6ms :: migrated=admitted#2 +4.6ms
+    目标 fixed: sample=old#3 missing=False admitted=1 failed=0 dropped=0
+    目标 migrated: sample=new#2 missing=False admitted=1 failed=1 dropped=0
+  接管事件: 第1轮 new#2
+  提示: 旧分片按配置最多在第 5 轮发请求；固定目标只挂在旧分片上，自第 6 轮起会缺样。旧分片要真正停止，需先处置固定目标。
+  提示: 上限 2：固定保留 1 个名额由旧分片批次请求占用（接管前批次内同时携带固定与迁移两份样本，只算 1 次实发）；省出的 1 个共享名额给新分片抓迁移目标，每轮每分片每目标最多 1 次，多出的名额空着。
+  提示: 第 1 轮旧批次内「迁移目标」失败（old shard target=migrated simulated failure）；批内另一份样本独立判定，不受牵连。
+  [PASS] 批次 HTTP 整体仍 200（部分失败信封）
+  [PASS] 批内固定项入账 -- {'admitted_elapsed_ms': 5.2, 'duration_ms': 5.1, 'http_status': 200, 'reason': '', 'seq': '3', 'status': 'admitted', 'target': 'fixed'}
+  [PASS] 批内迁移项失败 HTTP 503 -- {'admitted_elapsed_ms': None, 'duration_ms': 5.1, 'http_status': 503, 'reason': 'old shard target=migrated simulated failure', 'seq': None, 'status': 'failed', 'target': 'migrated'}
+  [PASS] 固定样本确实入账 old#
+  [PASS] 迁移由新分片补位入账并接管
+  [PASS] 整批仍只计一次实发
+  [PASS] old/batch 仅 +1
+  [PASS] 诊断记录部分失败
+
+INFO 场景 C：接管时旧批次仍在途（批内迁移慢 900ms）
+  接管瞬间观测: takeover_round=1, 旧批次请求#6 状态=in_flight, 固定缺样=True, 迁移来源=new#3
+  [PASS] 接管发生时旧批次仍在途
+  [PASS] 接管瞬间固定目标尚未结算（批次未回包）
+  [PASS] 接管瞬间迁移已由 new# 入账
+  第1轮 上限2 实发2 (旧1/新1, 批次1, 空额0) 用时907.5ms 接管=True 在途=0
+    请求#6 old /old/batch targets=[fixed,migrated] -> ok HTTP 200 907.5ms :: fixed=admitted#4 +907.5ms | migrated=dropped#3
+    请求#7 new /new/metrics targets=[migrated] -> ok HTTP 200 6.5ms :: migrated=admitted#3 +6.6ms
+    目标 fixed: sample=old#4 missing=False admitted=1 failed=0 dropped=0
+    目标 migrated: sample=new#3 missing=False admitted=1 failed=0 dropped=1
+  接管事件: 第1轮 new#3
+  提示: 旧分片按配置最多在第 5 轮发请求；固定目标只挂在旧分片上，自第 6 轮起会缺样。旧分片要真正停止，需先处置固定目标。
+  提示: 上限 2：固定保留 1 个名额由旧分片批次请求占用（接管前批次内同时携带固定与迁移两份样本，只算 1 次实发）；省出的 1 个共享名额给新分片抓迁移目标，每轮每分片每目标最多 1 次，多出的名额空着。
+  提示: 接管后收到并丢弃了 1 份旧批次中的迁移目标迟到样本（均未入账）；同一批的固定目标样本仍可正常入账。
+  [PASS] 旧批次最终成功且用时 >= 850ms -- 907.5ms
+  [PASS] 迟到旧批次仍给固定目标入账 -- {'admitted_elapsed_ms': 907.5, 'batched': True, 'dispatch_id': 6, 'round': 1, 'seq': '4', 'served_at': 1796450855.479966, 'shard': 'old', 'source': 'old#4', 'target': 'fixed', 'value': 4.0}
+  [PASS] 迟到旧批次的迁移样本丢弃 -- [{'admitted_elapsed_ms': None, 'batched': True, 'dispatch_id': 6, 'duration_ms': 907.5, 'generation': 1, 'http_status': 200, 'reason': '接管后迟到的旧批次：迁移目标旧样本丢弃；同批固定目标仍独立入账', 'round': 1, 'seq': '3', 'shard': 'old', 'status': 'dropped', 'target': 'migrated'}]
+  [PASS] 迁移目标最终来源仍是 new#
+  [PASS] 本轮实发仍为 2 次
+  [PASS] 值班提示包含迟到丢弃计数 -- 接管后收到并丢弃了 1 份旧批次中的迁移目标迟到样本（均未入账）；同一批的固定目标样本仍可正常入账。
+
+INFO 全部场景通过：35 项断言

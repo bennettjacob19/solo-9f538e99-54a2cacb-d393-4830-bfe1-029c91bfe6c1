@@ -3,30 +3,49 @@
 Data model
 ----------
 There are two *targets*: ``fixed`` (never migrated) and ``migrated`` (the one
-being moved).  There are two *shards*: ``old`` and ``new``, each exposing a real
-HTTP ``/metrics``.  The fixed target is only ever scraped from the old shard;
-the migrated target starts on the old shard and moves to the new shard.
+being moved).  There are two *shards*: ``old`` and ``new``, each exposing a
+real HTTP ``/metrics`` (and, for the merged old-shard fetch, a ``/batch``)
+endpoint.  The fixed target is only ever scraped from the old shard; the
+migrated target starts on the old shard and moves to the new shard.
 
-Rules implemented here (they mirror the on-call runbook):
+Batch merge (this iteration)
+----------------------------
+While the old shard still owns both targets, a round used to send two HTTP
+requests to the same sample endpoint (``/old/metrics?target=fixed`` and
+``/old/metrics?target=migrated``).  They are now merged into **one** HTTP
+request to ``/old/batch?targets=fixed,migrated``:
 
-* Each round reserves one slot for the fixed target.  The remaining
-  ``cap - 1`` slots are a shared pool that the old and the new shard compete
-  for, for the migrated target.
-* While the old shard is still allowed to send and no cutover has happened, it
-  gets first claim on one shared slot.  The new shard only gets leftover shared
-  slots, which means a round cap of 2 (one fixed + one shared) is genuinely
-  "only enough for one scrape".  The new shard can therefore only sample the
-  migrated target before the cutover when the shared pool has at least 2
-  slots (cap >= 3).
+* the single batch dispatch is charged to the fixed target's reserved slot
+  (one slot per round); the migrated sample rides inside the same response at
+  no extra HTTP / quota cost;
+* the shared pool ``cap - 1`` is therefore entirely available to the new
+  shard's one migrated-target fetch, so cap=2 already yields
+  ``old batch (1) + new migrated (1)`` instead of ``old fixed + old migrated``;
+* at cap=1 the shared pool is zero: only the reserved batch goes out (still
+  carrying both items), the new shard sends nothing.  The reserved slot stays
+  designated for the fixed target -- the merge never turns it into a second
+  slot or a new-shard dispatch;
+* one HTTP request always counts as exactly one actual dispatch, even when the
+  whole batch fails/times out.  The batch's two items are adjudicated
+  independently: a failed/invalid/missing migrated item does not prevent the
+  fixed item from being admitted (and vice versa).
+
+Rules preserved from the runbook
+---------------------------------
 * Failed / timed-out requests consume their slot; nothing is refunded.  The
-  reserved slot for the fixed target is not handed to anyone else, even when
-  the old shard may no longer send.
+  reserved slot is not handed to anyone else when the old shard may no longer
+  send, so after ``old_last_round`` the fixed target goes missing.
 * A target's first valid (HTTP 200 + parseable sample) response in a round is
-  the only one admitted.  Late duplicates are dropped.
-* The first new-shard sample admitted for the migrating target performs the
-  cutover: the old shard is no longer scraped for that target and any old
-  response still in flight is discarded when it arrives.
+  the only one admitted; later valid items are dropped.
+* The first admitted new-shard sample for the migrating target performs the
+  cutover: planning stops putting ``migrated`` into old batches and any old
+  batch/item still in flight is discarded for the migrating target when it
+  arrives -- but the same late old batch can still admit its fixed item.
 * A round may be opened while earlier rounds still have requests in flight.
+
+Settlement may happen item-by-item as a streaming batch arrives; this
+implementation settles all items of a batch when its single HTTP response
+completes (the spec explicitly allows waiting for the whole reply).
 """
 from __future__ import annotations
 
@@ -43,6 +62,7 @@ OLD = "old"
 NEW = "new"
 
 VALID_MODES = {"fast", "slow", "fail"}
+VALID_BATCH_ITEM_MODES = {"fast", "slow", "fail"}
 
 
 class ConfigError(ValueError):
@@ -51,7 +71,9 @@ class ConfigError(ValueError):
 
 def _validate_config(old_last_round: int, cap: int, timeout_s: float,
                      old_mode: str, old_slow_ms: float,
-                     new_mode: str, new_slow_ms: float) -> dict:
+                     new_mode: str, new_slow_ms: float,
+                     batch_migrated_mode: str = "fast",
+                     batch_migrated_slow_ms: float = 0.0) -> dict:
     if isinstance(old_last_round, bool) or not isinstance(old_last_round, int) or old_last_round < 0:
         raise ConfigError("旧分片最后可发请求的轮次必须是 >= 0 的整数")
     if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
@@ -64,6 +86,13 @@ def _validate_config(old_last_round: int, cap: int, timeout_s: float,
     for name, ms in (("old", old_slow_ms), ("new", new_slow_ms)):
         if not isinstance(ms, (int, float)) or ms < 0:
             raise ConfigError(f"{name} shard 慢回包毫秒数必须 >= 0")
+    if batch_migrated_mode not in VALID_BATCH_ITEM_MODES:
+        raise ConfigError(
+            f"批内迁移目标模拟模式必须是 {sorted(VALID_BATCH_ITEM_MODES)}")
+    if (isinstance(batch_migrated_slow_ms, bool)
+            or not isinstance(batch_migrated_slow_ms, (int, float))
+            or batch_migrated_slow_ms < 0):
+        raise ConfigError("批内迁移目标慢回包毫秒数必须 >= 0")
     return {
         "old_last_round": old_last_round,
         "cap": cap,
@@ -72,11 +101,19 @@ def _validate_config(old_last_round: int, cap: int, timeout_s: float,
         "old_slow_ms": float(old_slow_ms),
         "new_mode": new_mode,
         "new_slow_ms": float(new_slow_ms),
+        "batch_migrated_mode": batch_migrated_mode,
+        "batch_migrated_slow_ms": float(batch_migrated_slow_ms),
     }
 
 
 @dataclass
 class Attempt:
+    """One target-level adjudication record (an *item* of a dispatch).
+
+    A standalone ``/metrics`` request has exactly one attempt; a merged
+    ``/batch`` request has one attempt per carried target and all of them share
+    the same ``dispatch_id``.
+    """
     round_no: int
     target: str
     shard: str
@@ -89,6 +126,9 @@ class Attempt:
     http_status: Optional[int] = None
     seq: Optional[str] = None
     duration_ms: Optional[float] = None
+    dispatch_id: Optional[int] = None
+    batched: bool = False
+    admitted_elapsed_ms: Optional[float] = None
 
     def public(self) -> dict:
         return {
@@ -101,6 +141,43 @@ class Attempt:
             "http_status": self.http_status,
             "seq": self.seq,
             "duration_ms": self.duration_ms,
+            "dispatch_id": self.dispatch_id,
+            "batched": self.batched,
+            "admitted_elapsed_ms": self.admitted_elapsed_ms,
+        }
+
+
+@dataclass
+class Dispatch:
+    """One real HTTP request sent by the drill (the unit of 实发计数)."""
+    id: int
+    round_no: int
+    shard: str
+    kind: str                  # "batch" | "metrics"
+    path: str
+    targets: list
+    generation: int
+    epoch: int
+    started_at: float
+    finished_at: Optional[float] = None
+    status: str = "in_flight"  # in_flight | ok | failed | timeout | invalid
+    reason: str = ""
+    http_status: Optional[int] = None
+    duration_ms: Optional[float] = None
+
+    def public(self, item_summaries: Optional[list] = None) -> dict:
+        return {
+            "id": self.id,
+            "round": self.round_no,
+            "shard": self.shard,
+            "kind": self.kind,
+            "path": self.path,
+            "targets": list(self.targets),
+            "status": self.status,
+            "reason": self.reason,
+            "http_status": self.http_status,
+            "duration_ms": self.duration_ms,
+            "items": item_summaries or [],
         }
 
 
@@ -124,17 +201,25 @@ class Round:
         FIXED_TARGET: TargetRound(),
         MIGRATED_TARGET: TargetRound(),
     })
+    dispatches: list = field(default_factory=list)
     finished_at: Optional[float] = None
-    in_flight: int = 0
-    dispatched: int = 0
-    fixed_dispatched: int = 0
-    shared_dispatched: int = 0
+    in_flight: int = 0          # number of HTTP dispatches still outstanding
+    dispatched: int = 0         # number of HTTP requests actually planned/sent
+    fixed_dispatched: int = 0   # dispatches charged to the reserved slot
+    shared_dispatched: int = 0  # dispatches charged to the shared pool
     unused_slots: int = 0
     takeover: bool = False
 
     def duration_ms(self) -> float:
         end = self.finished_at if self.finished_at is not None else time.monotonic()
         return round((end - self.opened_at) * 1000, 1)
+
+
+@dataclass
+class _Job:
+    dispatch: Dispatch
+    url: str
+    items: list  # list[(target, Attempt)]
 
 
 class MigrationDrill:
@@ -149,6 +234,7 @@ class MigrationDrill:
             (OLD, MIGRATED_TARGET): old_url,
             (NEW, MIGRATED_TARGET): new_url,
         }
+        self._dispatch_seq = 0
         self._reset_locked()
 
     # -- state -----------------------------------------------------------
@@ -170,6 +256,8 @@ class MigrationDrill:
             kwargs.get("old_slow_ms", 0.0),
             kwargs.get("new_mode", "fast"),
             kwargs.get("new_slow_ms", 0.0),
+            kwargs.get("batch_migrated_mode", "fast"),
+            kwargs.get("batch_migrated_slow_ms", 0.0),
         )
         with self._lock:
             self.config = cfg
@@ -189,151 +277,314 @@ class MigrationDrill:
             rnd = Round(number=number, cap=cap, opened_at=time.monotonic(),
                         shared_cap=max(0, cap - 1))
             self.rounds.append(rnd)
-            plan = self._plan_locked(rnd)
+            jobs = self._plan_locked(rnd)
             rnd.unused_slots = max(0, cap - rnd.dispatched)
             snapshot = self._snapshot_locked()
 
         # Network I/O happens outside the lock; quota is already reserved for
-        # every planned request.  One thread per attempt keeps each round
+        # every planned dispatch.  One thread per HTTP dispatch keeps rounds
         # independent, so a later round may open while earlier rounds still
         # have requests in flight.
-        for shard, target, attempt in plan:
-            threading.Thread(target=self._run_attempt,
-                             args=(shard, target, attempt), daemon=True).start()
+        for job in jobs:
+            threading.Thread(target=self._run_dispatch,
+                             args=(job,), daemon=True).start()
         return snapshot
 
     def _plan_locked(self, rnd: Round) -> list:
-        """Reserve quota for this round and return (shard, target, attempt)."""
-        jobs = []
+        """Reserve quota for this round and return its dispatch jobs."""
+        jobs: list[_Job] = []
         cfg = self.config
         old_alive = rnd.number <= cfg["old_last_round"]
 
-        # Fixed target: one reserved slot every round, always on the old shard
-        # (only one of the two targets is migrated).  Once the old shard's
-        # last allowed round has passed nothing can fill this slot, so the
-        # fixed target goes missing -- the visible cost of stopping old.
+        # Reserved slot (exactly one per round, always on the old shard because
+        # the fixed target never migrates).  While the old shard still owns the
+        # migrating target (no cutover yet), the reserved request is the
+        # MERGED BATCH carrying both fixed and migrated: the old shard's two
+        # per-target fetches become one HTTP call.  After cutover the old batch
+        # carries only fixed.  Either way this single request consumes the
+        # fixed reserved slot -- the piggy-backed migrated item costs no slot.
         if old_alive:
-            attempt = self._new_attempt_locked(rnd, FIXED_TARGET, OLD)
+            batch_targets = [FIXED_TARGET]
+            if self.takeover_round is None:
+                batch_targets.append(MIGRATED_TARGET)
+            dispatch = self._new_dispatch_locked(
+                rnd, OLD, "batch", f"/{OLD}/batch", batch_targets)
+            item_pairs = []
+            for target in batch_targets:
+                attempt = self._new_attempt_locked(rnd, target, OLD, dispatch)
+                item_pairs.append((target, attempt))
             rnd.fixed_dispatched += 1
             rnd.dispatched += 1
             rnd.in_flight += 1
-            jobs.append((OLD, FIXED_TARGET, attempt))
+            jobs.append(_Job(dispatch=dispatch,
+                             url=self._batch_url(OLD, batch_targets, cfg),
+                             items=item_pairs))
 
-        # Shared quota for the migrating target.  Each shard sends at most one
-        # request for the target per round (the target keeps only its first
-        # valid sample, so a second request from the same shard could only
-        # ever be a dropped duplicate and would burn quota):
-        #   - after cutover: only new may send;
-        #   - after old's last round, before cutover: only new may send;
-        #   - before both: old takes one slot first, new still needs a slot
-        #     of its own afterwards.  A one-slot pool therefore stays with
-        #     old ("only enough for one scrape").
-        old_allowed = old_alive and self.takeover_round is None
-        old_takes = 1 if old_allowed and rnd.shared_cap >= 1 else 0
-        # New may send only if a shared slot survives the old shard's
-        # reservation.  A one-slot pool while old is still allowed therefore
-        # stays with old ("only enough for one scrape"); new takes over once
-        # old is retired or the pool has at least two slots.
-        new_takes = 1 if rnd.shared_cap - old_takes >= 1 else 0
-
-        if old_takes:
-            attempt = self._new_attempt_locked(rnd, MIGRATED_TARGET, OLD)
+        # Shared pool (cap - 1).  The old migrated fetch used to claim one of
+        # these slots; it is now inside the reserved batch, so the whole shared
+        # pool goes to the new shard's migrating-target fetch.  Each shard /
+        # target sends at most one request per round (only the first valid
+        # sample is kept), so a pool larger than one leaves empty slots.
+        if rnd.shared_cap >= 1:
+            dispatch = self._new_dispatch_locked(
+                rnd, NEW, "metrics", f"/{NEW}/metrics", [MIGRATED_TARGET])
+            attempt = self._new_attempt_locked(
+                rnd, MIGRATED_TARGET, NEW, dispatch)
             rnd.shared_dispatched += 1
             rnd.dispatched += 1
             rnd.in_flight += 1
-            jobs.append((OLD, MIGRATED_TARGET, attempt))
-
-        if new_takes:
-            attempt = self._new_attempt_locked(rnd, MIGRATED_TARGET, NEW)
-            rnd.shared_dispatched += 1
-            rnd.dispatched += 1
-            rnd.in_flight += 1
-            jobs.append((NEW, MIGRATED_TARGET, attempt))
+            jobs.append(_Job(dispatch=dispatch,
+                             url=self._single_url(NEW, MIGRATED_TARGET, cfg),
+                             items=[(MIGRATED_TARGET, attempt)]))
 
         return jobs
 
-    def _new_attempt_locked(self, rnd: Round, target: str, shard: str) -> Attempt:
+    def _new_dispatch_locked(self, rnd: Round, shard: str, kind: str,
+                             path: str, targets: list) -> Dispatch:
+        self._dispatch_seq += 1
+        dispatch = Dispatch(
+            id=self._dispatch_seq, round_no=rnd.number, shard=shard,
+            kind=kind, path=path, targets=list(targets),
+            generation=self.generation, epoch=self.epoch,
+            started_at=time.monotonic())
+        rnd.dispatches.append(dispatch)
+        return dispatch
+
+    def _new_attempt_locked(self, rnd: Round, target: str, shard: str,
+                           dispatch: Dispatch) -> Attempt:
         attempt = Attempt(round_no=rnd.number, target=target, shard=shard,
                           generation=self.generation, epoch=self.epoch,
-                          started_at=time.monotonic())
+                          started_at=dispatch.started_at,
+                          dispatch_id=dispatch.id,
+                          batched=dispatch.kind == "batch")
         rnd.targets[target].attempts.append(attempt)
         return attempt
 
     def route(self, shard: str, target: str) -> str:
         return self.routes[(shard, target)]
 
-    def _url_for(self, shard: str, target: str) -> str:
-        cfg = self.config
-        base = self.route(shard, target)
+    def _metrics_base(self, shard: str) -> str:
+        return self.old_url if shard == OLD else self.new_url
+
+    def _batch_endpoint(self, shard: str) -> str:
+        metrics = self._metrics_base(shard)
+        if metrics.endswith("/metrics"):
+            return metrics[: -len("/metrics")] + "/batch"
+        return metrics.rstrip("/") + "/batch"
+
+    @staticmethod
+    def _sim_params(shard: str, cfg: dict) -> list[str]:
+        """Batch-level / single-request simulation params for a shard."""
         mode = cfg[f"{shard}_mode"]
         slow_ms = cfg[f"{shard}_slow_ms"]
-        params = [f"target={target}"]
+        params: list[str] = []
         if mode == "slow" and slow_ms:
             params.append(f"latency_ms={int(slow_ms)}")
         elif mode == "fail":
             params.append("fail=1")
             if slow_ms:
                 params.append(f"latency_ms={int(slow_ms)}")
+        return params
+
+    def _single_url(self, shard: str, target: str, cfg: dict) -> str:
+        base = self.route(shard, target)
+        params = [f"target={target}"] + self._sim_params(shard, cfg)
         return base + "?" + "&".join(params)
 
-    # -- attempt lifecycle ----------------------------------------------
-    def _run_attempt(self, shard: str, target: str, attempt: Attempt) -> None:
-        url = self._url_for(shard, target)
+    def _batch_url(self, shard: str, targets: list, cfg: dict) -> str:
+        params = [f"targets={','.join(targets)}"]
+        # old_mode / old_slow_ms simulate the WHOLE merged batch request.
+        params += self._sim_params(shard, cfg)
+        # The in-batch migrated item has its own independent slow/fail switch
+        # (the page's "批内迁移目标" controls); fixed is never delayed here.
+        if shard == OLD and MIGRATED_TARGET in targets:
+            mode = cfg["batch_migrated_mode"]
+            slow_ms = cfg["batch_migrated_slow_ms"]
+            if mode == "slow" and slow_ms:
+                params.append(f"migrated_latency_ms={int(slow_ms)}")
+            elif mode == "fail":
+                params.append("migrated_fail=1")
+                if slow_ms:
+                    params.append(f"migrated_latency_ms={int(slow_ms)}")
+        return self._batch_endpoint(shard) + "?" + "&".join(params)
+
+    # -- dispatch lifecycle ----------------------------------------------
+    def _run_dispatch(self, job: _Job) -> None:
+        dispatch = job.dispatch
         timeout = self.config["timeout_s"]
-        parsed = None
-        status = 200
-        reason = ""
+        parsed_items: dict = {}
+        request_error: Optional[str] = None
+        request_timeout = False
+        envelope_broken = False
+
         try:
-            resp = requests.get(url, timeout=timeout)
-            status = resp.status_code
-            if status != 200:
-                reason = f"HTTP {status}"
+            resp = requests.get(job.url, timeout=timeout)
+            dispatch.http_status = resp.status_code
+            if resp.status_code != 200:
+                # Whole-request failure (e.g. batch-level fail=1 -> 503, or a
+                # proxy error).  Every carried item is settled as a failure.
+                request_error = f"HTTP {resp.status_code}"
+            elif dispatch.kind == "batch":
+                parsed_items, envelope_ok, envelope_reason = \
+                    self._parse_batch_response(resp)
+                if not envelope_ok:
+                    envelope_broken = True
+                    request_error = envelope_reason
             else:
-                parsed = parse_sample(resp.text, shard, target)
+                target = dispatch.targets[0]
+                parsed = parse_sample(resp.text, dispatch.shard, target)
                 if parsed is None:
-                    reason = "响应不是可解析的有效样本"
+                    envelope_broken = True
+                    request_error = "响应不是可解析的有效样本"
+                else:
+                    parsed_items[target] = {
+                        "parsed": parsed, "kind": None, "reason": "",
+                        "http_status": 200,
+                    }
         except requests.Timeout:
-            status = None
-            reason = f"超时 {timeout}s"
+            request_timeout = True
+            request_error = f"超时 {timeout}s"
         except requests.RequestException as exc:
-            status = None
-            reason = f"请求失败: {exc.__class__.__name__}"
+            request_error = f"请求失败: {exc.__class__.__name__}"
 
         with self._lock:
-            attempt.finished_at = time.monotonic()
-            attempt.duration_ms = round(
-                (attempt.finished_at - attempt.started_at) * 1000, 1)
-            attempt.http_status = status
-            attempt.reason = reason
+            now = time.monotonic()
+            dispatch.finished_at = now
+            dispatch.duration_ms = round((now - dispatch.started_at) * 1000, 1)
+
+            if request_timeout:
+                dispatch.status = "timeout"
+                dispatch.reason = request_error or "超时"
+            elif request_error is not None and envelope_broken \
+                    and dispatch.http_status == 200:
+                # HTTP 200 but the body is not a usable sample/envelope.
+                dispatch.status = "invalid"
+                dispatch.reason = request_error
+            elif request_error is not None:
+                dispatch.status = "failed"
+                dispatch.reason = request_error
+            else:
+                dispatch.status = "ok"
+                dispatch.reason = ""
+
             # A configuration reset while this request was in flight drops the
             # reply; its round objects no longer exist.
-            if attempt.epoch != self.epoch or attempt.round_no > len(self.rounds):
+            if dispatch.epoch != self.epoch or dispatch.round_no > len(self.rounds):
                 return
-            self._settle_locked(attempt, parsed)
-            rnd = self.rounds[attempt.round_no - 1]
+            rnd = self.rounds[dispatch.round_no - 1]
+
+            for target, attempt in job.items:
+                item = parsed_items.get(target)
+                if item is not None:
+                    self._settle_item_locked(
+                        rnd, attempt, dispatch,
+                        parsed=item.get("parsed"),
+                        failure_kind=item.get("kind"),
+                        reason=item.get("reason", ""),
+                        http_status=item.get("http_status"),
+                        dispatch_failed_reason=dispatch.reason,
+                        dispatch_status=dispatch.status)
+                else:
+                    # No per-item payload: the whole dispatch failed/timed out
+                    # or the envelope could not be read.  Every carried item is
+                    # adjudicated as failed/timeout/invalid on its own record.
+                    kind = ("timeout" if dispatch.status == "timeout"
+                            else "invalid" if dispatch.status == "invalid"
+                            else "failed")
+                    self._settle_item_locked(
+                        rnd, attempt, dispatch, parsed=None,
+                        failure_kind=kind,
+                        reason=dispatch.reason or "整批请求未返回样本",
+                        http_status=dispatch.http_status,
+                        dispatch_failed_reason=dispatch.reason,
+                        dispatch_status=dispatch.status)
+
             rnd.in_flight -= 1
             if rnd.in_flight == 0:
-                rnd.finished_at = attempt.finished_at
+                rnd.finished_at = now
 
-    def _settle_locked(self, attempt: Attempt, parsed: Optional[dict]) -> None:
-        rnd = self.rounds[attempt.round_no - 1]
+    @staticmethod
+    def _parse_batch_response(resp) -> tuple[dict, bool, str]:
+        """Parse the JSON batch envelope.
+
+        Returns ``(items_by_target, envelope_ok, envelope_reason)`` where each
+        item is ``{"parsed": dict|None, "kind": None|"invalid"|"failed",
+        "reason": str, "http_status": int|None}``.
+        """
+        try:
+            data = resp.json()
+        except ValueError:
+            return {}, False, "批次响应不是合法 JSON"
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            return {}, False, "批次响应缺少 results 列表"
+        shard = data.get("shard") or ""
+        items: dict = {}
+        for res in data["results"]:
+            if not isinstance(res, dict):
+                continue
+            target = str(res.get("target", ""))
+            if not target:
+                continue
+            if res.get("ok") and isinstance(res.get("text"), str):
+                # Re-validate the exposition with the same strict label checks
+                # as standalone scrapes, so a bogus batch body is not admitted.
+                parsed = parse_sample(res["text"], shard or resp.headers.get(
+                    "X-Sample-Shard", ""), target)
+                if parsed is None:
+                    items[target] = {
+                        "parsed": None, "kind": "invalid",
+                        "reason": "批内样本不是可解析的有效样本",
+                        "http_status": res.get("http_status", 200),
+                    }
+                else:
+                    items[target] = {
+                        "parsed": parsed, "kind": None, "reason": "",
+                        "http_status": 200,
+                    }
+            else:
+                items[target] = {
+                    "parsed": None, "kind": "failed",
+                    "reason": str(res.get("reason")
+                                  or f"批内目标 {target} 失败 "
+                                     f"HTTP {res.get('http_status')}"),
+                    "http_status": res.get("http_status"),
+                }
+        return items, True, ""
+
+    def _settle_item_locked(self, rnd: Round, attempt: Attempt,
+                            dispatch: Dispatch, *, parsed: Optional[dict],
+                            failure_kind: Optional[str], reason: str,
+                            http_status: Optional[int],
+                            dispatch_failed_reason: str,
+                            dispatch_status: str) -> None:
+        attempt.finished_at = dispatch.finished_at
+        attempt.duration_ms = dispatch.duration_ms
+        attempt.http_status = http_status
+        if reason:
+            attempt.reason = reason
+        elif dispatch_failed_reason:
+            attempt.reason = dispatch_failed_reason
+
         target_round = rnd.targets[attempt.target]
 
         if parsed is None:
-            if attempt.http_status is None and "超时" in attempt.reason:
+            if failure_kind == "timeout" or dispatch_status == "timeout":
                 attempt.status = "timeout"
-            elif "有效样本" in attempt.reason:
+            elif failure_kind == "invalid":
                 attempt.status = "invalid"
             else:
                 attempt.status = "failed"
             return
 
         # Stale response: the cutover already retired the old shard for the
-        # migrating target, so this reply must not be admitted.
+        # migrating target, so this batch item must not be admitted.  This is
+        # checked before duplicate handling: a late old batch is still allowed
+        # to settle its FIXED item (different target) through the same method.
         if (attempt.target == MIGRATED_TARGET and attempt.shard == OLD
                 and self.takeover_round is not None):
             attempt.status = "dropped"
-            attempt.reason = "接管后迟到的旧分片回包，不入账"
+            attempt.reason = ("接管后迟到的旧批次：迁移目标旧样本丢弃；"
+                              "同批固定目标仍独立入账")
             attempt.seq = parsed.get("seq")
             return
 
@@ -354,10 +605,14 @@ class MigrationDrill:
                 "round": attempt.round_no,
                 "shard": NEW,
                 "seq": parsed.get("seq"),
-                "cut_over_at": round(attempt.finished_at, 3),
+                "cut_over_at": round(attempt.finished_at or time.monotonic(), 3),
             })
+
+        elapsed = round((dispatch.finished_at - rnd.opened_at) * 1000, 1) \
+            if dispatch.finished_at is not None else None
         attempt.status = "admitted"
         attempt.seq = parsed.get("seq")
+        attempt.admitted_elapsed_ms = elapsed
         target_round.sample = {
             "target": attempt.target,
             "shard": attempt.shard,
@@ -366,6 +621,9 @@ class MigrationDrill:
             "served_at": parsed.get("served_at"),
             "source": f"{attempt.shard}#{parsed.get('seq')}",
             "round": rnd.number,
+            "dispatch_id": dispatch.id,
+            "batched": dispatch.kind == "batch",
+            "admitted_elapsed_ms": elapsed,
         }
 
     # -- snapshot --------------------------------------------------------
@@ -373,7 +631,8 @@ class MigrationDrill:
         cfg = self.config
         rounds = []
         totals = {"dispatched": 0, "missing": 0, "admitted": 0,
-                  "failed": 0, "dropped": 0, "inflight": 0}
+                  "failed": 0, "dropped": 0, "inflight": 0,
+                  "batch_dispatched": 0}
         for rnd in self.rounds:
             targets = {}
             for name, tr in rnd.targets.items():
@@ -399,10 +658,32 @@ class MigrationDrill:
                 totals["inflight"] += len(inflight)
                 if tr.missing:
                     totals["missing"] += 1
+
+            # Actual HTTP dispatch counts by shard (a merged batch is ONE).
             by_shard = {OLD: 0, NEW: 0}
-            for tr in rnd.targets.values():
-                for a in tr.attempts:
-                    by_shard[a.shard] += 1
+            for d in rnd.dispatches:
+                by_shard[d.shard] += 1
+                if d.kind == "batch":
+                    totals["batch_dispatched"] += 1
+
+            dispatch_public = []
+            for d in rnd.dispatches:
+                item_summaries = []
+                for target in d.targets:
+                    for a in rnd.targets[target].attempts:
+                        if a.dispatch_id == d.id:
+                            item_summaries.append({
+                                "target": target,
+                                "status": a.status,
+                                "reason": a.reason,
+                                "http_status": a.http_status,
+                                "seq": a.seq,
+                                "admitted_elapsed_ms": a.admitted_elapsed_ms,
+                                "duration_ms": a.duration_ms,
+                            })
+                            break
+                dispatch_public.append(d.public(item_summaries))
+
             totals["dispatched"] += rnd.dispatched
             rounds.append({
                 "round": rnd.number,
@@ -411,16 +692,18 @@ class MigrationDrill:
                 "dispatched": rnd.dispatched,
                 "unused_slots": rnd.unused_slots,
                 "by_shard": by_shard,
+                "batch_count": sum(1 for d in rnd.dispatches
+                                   if d.kind == "batch"),
                 "shared_dispatched": rnd.shared_dispatched,
                 "fixed_dispatched": rnd.fixed_dispatched,
                 "fixed_slot_used": rnd.fixed_dispatched > 0,
                 "takeover": rnd.takeover,
                 "in_flight": rnd.in_flight,
                 "duration_ms": rnd.duration_ms(),
+                "dispatches": dispatch_public,
                 "old_sent_for_migrated": any(
                     a.shard == OLD and a.target == MIGRATED_TARGET
-                    for a in rnd.targets[MIGRATED_TARGET].attempts
-                ),
+                    for a in rnd.targets[MIGRATED_TARGET].attempts),
                 "targets": targets,
             })
 
@@ -435,6 +718,20 @@ class MigrationDrill:
                 if r["targets"][name]["missing"]:
                     missing_by_target[name].append(r["round"])
 
+        partial_failures = []
+        for r in rounds:
+            for d in r["dispatches"]:
+                if d["kind"] != "batch":
+                    continue
+                for item in d["items"]:
+                    if item["status"] in ("failed", "timeout", "invalid"):
+                        partial_failures.append({
+                            "round": r["round"],
+                            "target": item["target"],
+                            "status": item["status"],
+                            "reason": item["reason"],
+                        })
+
         warnings = []
         if rounds:
             if cfg["old_last_round"] == 0:
@@ -446,25 +743,35 @@ class MigrationDrill:
                     f"旧分片按配置最多在第 {cfg['old_last_round']} 轮发请求；"
                     f"固定目标只挂在旧分片上，自第 {cfg['old_last_round'] + 1} 轮起"
                     "会缺样。旧分片要真正停止，需先处置固定目标。")
-            if cfg["cap"] - 1 < 1:
+            if cfg["cap"] == 1:
                 warnings.append(
-                    "每轮上限只够固定目标，迁移目标拿不到任何共享名额，"
-                    "不会产生新分片样本。")
-            if cfg["cap"] - 1 == 1 and self.takeover_round is None and len(rounds) <= cfg["old_last_round"]:
+                    "上限为 1：只有固定目标的 1 个保留名额，旧分片把固定与迁移"
+                    "两次抓取合并进同一个批次 HTTP 请求（实发仍计 1 次）；"
+                    "共享名额为 0，新分片不发请求，保留名额仍只对应固定目标。")
+            else:
                 warnings.append(
-                    "余量只有 1 个共享名额：旧分片仍可发时会先占用它，"
-                    "新分片要等旧分片最后一轮之后才能拿到样本（接管随之发生）。")
+                    f"上限 {cfg['cap']}：固定保留 1 个名额由旧分片批次请求占用"
+                    "（接管前批次内同时携带固定与迁移两份样本，只算 1 次实发）；"
+                    f"省出的 {cfg['cap'] - 1} 个共享名额给新分片抓迁移目标，"
+                    "每轮每分片每目标最多 1 次，多出的名额空着。")
             if not self.takeover_round and rounds:
-                warnings.append("尚未接管：迁移目标仍由旧分片入账，新分片还没有首份有效样本。")
+                warnings.append("尚未接管：迁移目标仍由旧批次入账，新分片还没有首份有效样本。")
             if self.takeover_round is not None:
                 after = [r for r in rounds if r["round"] >= self.takeover_round]
                 late = sum(
                     1 for r in after
                     for a in r["targets"][MIGRATED_TARGET]["attempts"]
-                    if a["shard"] == OLD and a["status"] == "dropped")
+                    if a["shard"] == OLD and a["status"] == "dropped"
+                    and "接管后迟到" in (a.get("reason") or ""))
                 if late:
                     warnings.append(
-                        f"接管后收到并丢弃了 {late} 份旧分片迟到回包，均未入账。")
+                        f"接管后收到并丢弃了 {late} 份旧批次中的迁移目标迟到样本"
+                        "（均未入账）；同一批的固定目标样本仍可正常入账。")
+            for pf in partial_failures:
+                label = TARGET_LABELS.get(pf["target"], pf["target"])
+                warnings.append(
+                    f"第 {pf['round']} 轮旧批次内「{label}」{STATUS_LABELS.get(pf['status'], pf['status'])}"
+                    f"（{pf['reason']}）；批内另一份样本独立判定，不受牵连。")
 
         return {
             "config": dict(cfg),
@@ -479,9 +786,17 @@ class MigrationDrill:
                 "missing_rounds": {
                     k: v for k, v in missing_by_target.items() if v
                 },
+                "batch_partial_failures": partial_failures,
                 "warnings": warnings,
             },
         }
+
+
+TARGET_LABELS = {FIXED_TARGET: "固定目标", MIGRATED_TARGET: "迁移目标"}
+STATUS_LABELS = {
+    "in_flight": "在途", "admitted": "入账", "dropped": "丢弃",
+    "failed": "失败", "timeout": "超时", "invalid": "无效",
+}
 
 
 def parse_sample(text: str, shard: str, target: str) -> Optional[dict]:

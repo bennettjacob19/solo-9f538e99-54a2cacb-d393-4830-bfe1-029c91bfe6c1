@@ -18,6 +18,11 @@ services:
       TARGET_PORT: "8001"
     ports:
       - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     depends_on:
       target:
         condition: service_healthy

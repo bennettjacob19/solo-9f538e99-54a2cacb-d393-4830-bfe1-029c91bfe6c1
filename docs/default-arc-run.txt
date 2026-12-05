@@ -1,0 +1,16 @@
+默认页面配置: old_last_round=2 cap=2 全部 fast（与 index.html 表单默认值一致）
+第1轮 cap=2 实发=2 旧/新=1/1 批次=1 空额=0 用时=4.0ms 本轮接管=False
+   old /old/batch     targets=[fixed,migrated        ] ok      HTTP200 3.5ms
+   new /new/metrics   targets=[migrated              ] ok      HTTP200 4.0ms
+   fixed=old#5  migrated=old#4
+第2轮 cap=2 实发=2 旧/新=1/1 批次=1 空额=0 用时=3.7ms 本轮接管=True
+   old /old/batch     targets=[fixed,migrated        ] ok      HTTP200 3.7ms
+   new /new/metrics   targets=[migrated              ] ok      HTTP200 2.9ms
+   fixed=old#6  migrated=new#5
+第3轮 cap=2 实发=1 旧/新=0/1 批次=0 空额=1 用时=4.0ms 本轮接管=False
+   new /new/metrics   targets=[migrated              ] ok      HTTP200 4.0ms
+   fixed=None  migrated=new#6
+第4轮 cap=2 实发=1 旧/新=0/1 批次=0 空额=1 用时=7.4ms 本轮接管=False
+   new /new/metrics   targets=[migrated              ] ok      HTTP200 7.4ms
+   fixed=None  migrated=new#7
+最终 takeover_round = 2

@@ -39,6 +39,9 @@ def create_app() -> Flask:
                 old_slow_ms=_float(data.get("old_slow_ms"), 0.0),
                 new_mode=str(data.get("new_mode", "fast")),
                 new_slow_ms=_float(data.get("new_slow_ms"), 0.0),
+                batch_migrated_mode=str(data.get("batch_migrated_mode", "fast")),
+                batch_migrated_slow_ms=_float(
+                    data.get("batch_migrated_slow_ms"), 0.0),
             ))
         except ConfigError as exc:
             return jsonify({"error": str(exc)}), 400

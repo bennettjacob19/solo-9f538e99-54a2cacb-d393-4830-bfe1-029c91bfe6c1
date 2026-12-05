@@ -51,6 +51,8 @@ tr:last-child td { border-bottom: none; }
 .pill { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 12px; }
 .pill.old { background: rgba(224, 180, 74, .15); color: var(--wait); }
 .pill.new { background: rgba(90, 169, 239, .15); color: var(--accent); }
+.pill.batch { background: rgba(62, 207, 142, .18); color: var(--ok); border: 1px solid rgba(62, 207, 142, .35); }
+.small { font-size: 11px; }
 
 .status { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 12px; }
 .status.in_flight { background: rgba(224, 180, 74, .15); color: var(--wait); }
@@ -59,5 +61,7 @@ tr:last-child td { border-bottom: none; }
 .status.failed, .status.timeout, .status.invalid { background: rgba(239, 106, 106, .15); color: var(--bad); }
 
 .attempts { margin-bottom: 12px; }
+.dispatch-table td { font-size: 12.5px; }
+.dispatch-table .status { white-space: nowrap; }
 #takeovers { padding-left: 20px; }
 #takeovers li { margin: 4px 0; }
