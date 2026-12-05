@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Prometheus 抓取任务迁移演练</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>Prometheus 抓取任务迁移演练</h1>
+  <p class="sub">本页经 HTTP 实抓 <code>/old/metrics</code> 与 <code>/new/metrics</code> 两个样例目标，前端逐轮发起抓取。</p>
+</header>
+
+<section class="controls">
+  <form id="config-form">
+    <label>旧分片最后可发请求的轮次
+      <input type="number" name="old_last_round" min="0" value="2" required>
+    </label>
+    <label>每轮请求上限
+      <input type="number" name="cap" min="1" value="2" required>
+    </label>
+    <label>单次请求超时（秒）
+      <input type="number" name="timeout_s" min="0.1" step="0.1" value="3" required>
+    </label>
+    <label>旧分片模拟
+      <select name="old_mode">
+        <option value="fast">正常回包</option>
+        <option value="slow">慢回包</option>
+        <option value="fail">失败 (503)</option>
+      </select>
+    </label>
+    <label>旧分片慢回包（毫秒）
+      <input type="number" name="old_slow_ms" min="0" step="100" value="0">
+    </label>
+    <label>新分片模拟
+      <select name="new_mode">
+        <option value="fast">正常回包</option>
+        <option value="slow">慢回包</option>
+        <option value="fail">失败 (503)</option>
+      </select>
+    </label>
+    <label>新分片慢回包（毫秒）
+      <input type="number" name="new_slow_ms" min="0" step="100" value="0">
+    </label>
+    <div class="buttons">
+      <button type="submit" class="primary">应用配置（清空轮次）</button>
+      <button type="button" id="next-round">发起下一轮</button>
+    </div>
+  </form>
+  <p class="hint">每轮固定目标保留 1 个名额，其余由新旧分片共享；失败与超时同样占额。旧分片在接管轮次或最后一轮之后不再抓迁移目标。</p>
+</section>
+
+<section id="summary" class="summary"></section>
+<section class="warnbox"><h2>值班提示</h2><ul id="warnings"></ul></section>
+
+<section class="table-wrap">
+  <table id="rounds">
+    <thead>
+      <tr>
+        <th>轮次</th>
+        <th>上限 / 实发</th>
+        <th>旧/新实发</th>
+        <th>固定目标样本来源</th>
+        <th>迁移目标样本来源</th>
+        <th>缺样</th>
+        <th>用时</th>
+        <th>接管</th>
+        <th>在途</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<section class="details">
+  <h2>各轮请求明细</h2>
+  <div id="attempts"></div>
+  <h2>接管事件</h2>
+  <ul id="takeovers"></ul>
+</section>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
